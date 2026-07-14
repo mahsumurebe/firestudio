@@ -1,5 +1,6 @@
 import React from 'react';
-import { useTheme } from '@mui/material';
+import { IconButton, useTheme } from '@mui/material';
+import { AccountTree as SubcollectionsIcon } from '@mui/icons-material';
 import { MONOSPACE_FONT_FAMILY } from '../../../../shared/utils/constants';
 import CellRenderer from './CellRenderer';
 import { FirestoreValue } from '../../../../shared/utils/firestoreUtils';
@@ -36,6 +37,8 @@ interface TableRowProps {
     originalValue: FirestoreValue;
   }) => void;
   setTempDateValue: (value: string) => void;
+  onOpenSubcollections: (event: React.MouseEvent<HTMLElement>, docId: string) => void;
+  onFieldContextMenu?: (event: React.MouseEvent<HTMLElement>, docId: string, field: string) => void;
 }
 
 const TableRow: React.FC<TableRowProps> = ({
@@ -63,6 +66,8 @@ const TableRow: React.FC<TableRowProps> = ({
   setDateMenuAnchor,
   setDateMenuData,
   setTempDateValue,
+  onOpenSubcollections,
+  onFieldContextMenu,
 }) => {
   const theme = useTheme();
   const isDark = theme.palette.mode === 'dark';
@@ -108,7 +113,7 @@ const TableRow: React.FC<TableRowProps> = ({
       <div
         title={doc.id}
         style={{
-          padding: '6px 8px',
+          padding: '4px 6px',
           color: theme.palette.primary.main,
           fontWeight: 500,
           fontFamily: MONOSPACE_FONT_FAMILY,
@@ -116,10 +121,12 @@ const TableRow: React.FC<TableRowProps> = ({
           borderBottom: cellBorder,
           borderRight: cellBorder,
           overflow: 'hidden',
-          textOverflow: 'ellipsis',
-          whiteSpace: 'nowrap',
           backgroundColor: rowBg,
           transition: 'background-color 0.1s ease',
+          display: 'flex',
+          alignItems: 'center',
+          gap: 4,
+          minWidth: 0,
         }}
         onMouseEnter={(e) => {
           if (!isRowSelected) e.currentTarget.style.backgroundColor = tableColors.rowHover;
@@ -128,7 +135,25 @@ const TableRow: React.FC<TableRowProps> = ({
           if (!isRowSelected) e.currentTarget.style.backgroundColor = rowBg;
         }}
       >
-        {doc.id}
+        <span
+          style={{
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+            flex: 1,
+            minWidth: 0,
+          }}
+        >
+          {doc.id}
+        </span>
+        <IconButton
+          size="small"
+          title="Subcollections"
+          onClick={(e) => onOpenSubcollections(e, doc.id)}
+          sx={{ p: 0.25, color: 'text.secondary', flexShrink: 0 }}
+        >
+          <SubcollectionsIcon sx={{ fontSize: 14 }} />
+        </IconButton>
       </div>
 
       {/* Field cells */}
@@ -182,6 +207,7 @@ const TableRow: React.FC<TableRowProps> = ({
             setDateMenuAnchor={setDateMenuAnchor}
             setDateMenuData={setDateMenuData}
             setTempDateValue={setTempDateValue}
+            onContextMenu={(e) => onFieldContextMenu?.(e, doc.id, f)}
           />
         );
       })}

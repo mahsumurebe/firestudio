@@ -10,7 +10,7 @@ const { ipcMain, shell, BrowserWindow } = require('electron');
 const http = require('http');
 const net = require('net');
 const fetch = require('node-fetch');
-const { convertToFirestoreValue, parseFirestoreDocument } = require('../utils/firestoreHelpers');
+const { convertToFirestoreValue, convertFilterValue, parseFirestoreDocument } = require('../utils/firestoreHelpers');
 
 /** Path segment for Firestore REST: "(default)" literal or percent-encoded custom id */
 function firestoreDbPathSegment(databaseId) {
@@ -27,6 +27,92 @@ function databaseIdFromHandlerParams(params, fallback = '(default)') {
     return String(params.databaseId).trim();
   }
   return fallback;
+}
+
+const GOOGLE_FILTER_OPS = {
+  '==': 'EQUAL',
+  '!=': 'NOT_EQUAL',
+  '<': 'LESS_THAN',
+  '<=': 'LESS_THAN_OR_EQUAL',
+  '>': 'GREATER_THAN',
+  '>=': 'GREATER_THAN_OR_EQUAL',
+  'array-contains': 'ARRAY_CONTAINS',
+  'array-contains-any': 'ARRAY_CONTAINS_ANY',
+  in: 'IN',
+  'not-in': 'NOT_IN',
+};
+
+function buildGoogleFieldFilter(condition) {
+  return {
+    fieldFilter: {
+      field: { fieldPath: condition.field },
+      op: GOOGLE_FILTER_OPS[condition.op || condition.operator] || 'EQUAL',
+      value: convertFilterValue(condition.value),
+    },
+  };
+}
+
+function buildGoogleStructuredQuery({
+  collectionPath,
+  limit = 50,
+  where = null,
+  orderBy = null,
+  startAfterDoc = null,
+}) {
+  const parts = String(collectionPath || '')
+    .split('/')
+    .filter(Boolean);
+  const collectionId = parts[parts.length - 1] || collectionPath;
+  const parentDocumentPath = parts.length > 1 ? parts.slice(0, -1).join('/') : '';
+
+  const structuredQuery = {
+    from: [{ collectionId }],
+    limit: typeof limit === 'number' ? limit : parseInt(limit, 10) || 50,
+  };
+
+  if (Array.isArray(where) && where.length > 0) {
+    const filters = where.filter((w) => w?.field).map(buildGoogleFieldFilter);
+    if (filters.length === 1) {
+      structuredQuery.where = filters[0];
+    } else if (filters.length > 1) {
+      structuredQuery.where = {
+        compositeFilter: { op: 'AND', filters },
+      };
+    }
+  }
+
+  const orderList = Array.isArray(orderBy) ? orderBy : orderBy?.field ? [orderBy] : [];
+  const orderByClause = orderList
+    .filter((o) => o?.field)
+    .map((o) => ({
+      field: { fieldPath: o.field },
+      direction: String(o.direction || 'asc').toLowerCase() === 'desc' ? 'DESCENDING' : 'ASCENDING',
+    }));
+
+  // Always include __name__ for stable pagination cursors
+  orderByClause.push({
+    field: { fieldPath: '__name__' },
+    direction: 'ASCENDING',
+  });
+  structuredQuery.orderBy = orderByClause;
+
+  if (startAfterDoc && startAfterDoc.id) {
+    const cursorValues = [];
+    for (const o of orderList.filter((x) => x?.field)) {
+      const fieldVal = startAfterDoc.data ? startAfterDoc.data[o.field] : undefined;
+      cursorValues.push(convertFilterValue(fieldVal === undefined ? null : fieldVal));
+    }
+    // Document reference as final cursor component matching __name__ orderBy
+    cursorValues.push({
+      referenceValue: startAfterDoc.referenceValue || startAfterDoc.id,
+    });
+    structuredQuery.startAt = {
+      values: cursorValues,
+      before: false,
+    };
+  }
+
+  return { structuredQuery, parentDocumentPath, orderList };
 }
 
 function parseDatabaseIdFromResourceName(name) {
@@ -473,11 +559,17 @@ function registerHandlers() {
         return { success: false, error: 'Invalid project ID' };
       }
       const databaseId = typeof params === 'object' && params ? databaseIdFromHandlerParams(params) : '(default)';
+      const parent =
+        typeof params === 'object' && params && typeof params.parent === 'string' ? params.parent.trim() : '';
       const dbSeg = firestoreDbPathSegment(databaseId);
-      const result = await authenticatedFetch(
-        `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbSeg}/documents:listCollectionIds`,
-        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) },
-      );
+      const listUrl = parent
+        ? `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbSeg}/documents/${parent}:listCollectionIds`
+        : `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbSeg}/documents:listCollectionIds`;
+      const result = await authenticatedFetch(listUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
       if (!result.ok) return result.error;
 
       const data = result.data;
@@ -488,31 +580,138 @@ function registerHandlers() {
     }
   });
 
-  ipcMain.handle('google:getDocuments', async (event, { projectId, collectionPath, limit = 50, databaseId }) => {
+  ipcMain.handle('google:listSubcollections', async (event, { projectId, documentPath, databaseId }) => {
     try {
+      if (!projectId || !documentPath) {
+        return { success: false, error: 'Invalid project ID or document path' };
+      }
       const dbSeg = firestoreDbPathSegment(databaseIdFromHandlerParams({ databaseId }));
       const result = await authenticatedFetch(
-        `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbSeg}/documents/${collectionPath}?pageSize=${limit}`,
+        `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbSeg}/documents/${documentPath}:listCollectionIds`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) },
       );
       if (!result.ok) return result.error;
 
       const data = result.data;
       if (data.error) return { success: false, error: data.error.message, requiresReauth: data.error.code === 401 };
-
-      const documents = (data.documents || []).map((doc) => {
-        const pathParts = doc.name.split('/');
-        const docId = pathParts[pathParts.length - 1];
-        return {
-          id: docId,
-          data: parseFirestoreDocument(doc.fields || {}),
-          path: collectionPath + '/' + docId,
-        };
-      });
-      return { success: true, documents };
+      return { success: true, subcollections: data.collectionIds || [] };
     } catch (error) {
       return { success: false, error: error.message };
     }
   });
+
+  ipcMain.handle(
+    'google:getDocuments',
+    async (
+      event,
+      {
+        projectId,
+        collectionPath,
+        limit = 50,
+        databaseId,
+        where = null,
+        orderBy = null,
+        startAfter = null,
+        pageToken = null,
+      },
+    ) => {
+      try {
+        const dbSeg = firestoreDbPathSegment(databaseIdFromHandlerParams({ databaseId }));
+        const hasQuery =
+          (Array.isArray(where) && where.length > 0) ||
+          (Array.isArray(orderBy) && orderBy.length > 0) ||
+          orderBy?.field ||
+          !!startAfter;
+
+        const parts = String(collectionPath || '')
+          .split('/')
+          .filter(Boolean);
+        const isNested = parts.length > 1;
+
+        if (hasQuery || isNested) {
+          let startAfterDoc = null;
+          if (startAfter) {
+            const startAfterId = typeof startAfter === 'string' ? startAfter : startAfter.id;
+            startAfterDoc = {
+              id: startAfterId,
+              data: typeof startAfter === 'object' && startAfter?.data ? startAfter.data : {},
+              referenceValue: `projects/${projectId}/databases/${dbSeg}/documents/${collectionPath}/${startAfterId}`,
+            };
+          }
+
+          const { structuredQuery, parentDocumentPath } = buildGoogleStructuredQuery({
+            collectionPath,
+            limit,
+            where,
+            orderBy,
+            startAfterDoc,
+          });
+          const runUrl = parentDocumentPath
+            ? `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbSeg}/documents/${parentDocumentPath}:runQuery`
+            : `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbSeg}/documents:runQuery`;
+
+          const result = await authenticatedFetch(runUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ structuredQuery }),
+          });
+          if (!result.ok) return result.error;
+
+          const data = result.data;
+          if (data && !Array.isArray(data) && data.error) {
+            return { success: false, error: data.error.message, requiresReauth: data.error.code === 401 };
+          }
+
+          const documents = (Array.isArray(data) ? data : [])
+            .filter((item) => item?.document)
+            .map((item) => {
+              const doc = item.document;
+              const pathParts = doc.name.split('/');
+              const docId = pathParts[pathParts.length - 1];
+              return {
+                id: docId,
+                data: parseFirestoreDocument(doc.fields || {}),
+                path: `${collectionPath}/${docId}`,
+              };
+            });
+          return {
+            success: true,
+            documents,
+            hasMore: documents.length >= limit,
+            nextCursor: documents.length > 0 ? documents[documents.length - 1].id : null,
+          };
+        }
+
+        let listUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbSeg}/documents/${collectionPath}?pageSize=${limit}`;
+        if (pageToken) listUrl += `&pageToken=${encodeURIComponent(pageToken)}`;
+
+        const result = await authenticatedFetch(listUrl);
+        if (!result.ok) return result.error;
+
+        const data = result.data;
+        if (data.error) return { success: false, error: data.error.message, requiresReauth: data.error.code === 401 };
+
+        const documents = (data.documents || []).map((doc) => {
+          const pathParts = doc.name.split('/');
+          const docId = pathParts[pathParts.length - 1];
+          return {
+            id: docId,
+            data: parseFirestoreDocument(doc.fields || {}),
+            path: collectionPath + '/' + docId,
+          };
+        });
+        return {
+          success: true,
+          documents,
+          hasMore: !!data.nextPageToken,
+          nextCursor: data.nextPageToken || (documents.length > 0 ? documents[documents.length - 1].id : null),
+          pageToken: data.nextPageToken || null,
+        };
+      } catch (error) {
+        return { success: false, error: error.message };
+      }
+    },
+  );
 
   ipcMain.handle('google:getDocument', async (event, { projectId, documentPath, databaseId }) => {
     try {
@@ -532,12 +731,27 @@ function registerHandlers() {
 
       const pathParts = doc.name.split('/');
       const docId = pathParts[pathParts.length - 1];
+
+      let subcollections = [];
+      try {
+        const listResult = await authenticatedFetch(
+          `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbSeg}/documents/${documentPath}:listCollectionIds`,
+          { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) },
+        );
+        if (listResult.ok && listResult.data && !listResult.data.error) {
+          subcollections = listResult.data.collectionIds || [];
+        }
+      } catch (error) {
+        void error;
+      }
+
       return {
         success: true,
         document: {
           id: docId,
           data: parseFirestoreDocument(doc.fields || {}),
           path: documentPath,
+          subcollections,
         },
       };
     } catch (error) {
@@ -553,8 +767,12 @@ function registerHandlers() {
       }
 
       const dbSeg = firestoreDbPathSegment(databaseIdFromHandlerParams({ databaseId }));
+      // Use updateMask so omitted fields can later be deleted via dedicated API
+      const updateMask = Object.keys(fields)
+        .map((k) => `updateMask.fieldPaths=${encodeURIComponent(k)}`)
+        .join('&');
       const result = await authenticatedFetch(
-        `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbSeg}/documents/${collectionPath}/${documentId}`,
+        `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbSeg}/documents/${collectionPath}/${documentId}?${updateMask}`,
         { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ fields }) },
       );
       if (!result.ok) return result.error;
@@ -571,6 +789,41 @@ function registerHandlers() {
       return { success: false, error: error.message };
     }
   });
+
+  // Delete specific fields from a document (updateMask without field values)
+  ipcMain.handle(
+    'google:deleteDocumentFields',
+    async (event, { projectId, collectionPath, documentId, fields, databaseId }) => {
+      try {
+        if (!Array.isArray(fields) || fields.length === 0) {
+          return { success: false, error: 'No fields to delete' };
+        }
+        const dbSeg = firestoreDbPathSegment(databaseIdFromHandlerParams({ databaseId }));
+        const mask = fields
+          .filter((f) => typeof f === 'string' && f.trim())
+          .map((f) => `updateMask.fieldPaths=${encodeURIComponent(f.trim())}`)
+          .join('&');
+        if (!mask) return { success: false, error: 'No valid fields to delete' };
+
+        const result = await authenticatedFetch(
+          `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbSeg}/documents/${collectionPath}/${documentId}?${mask}`,
+          { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ fields: {} }) },
+        );
+        if (!result.ok) return result.error;
+
+        const responseData = result.data;
+        if (responseData.error)
+          return {
+            success: false,
+            error: responseData.error.message,
+            requiresReauth: responseData.error.code === 401,
+          };
+        return { success: true };
+      } catch (error) {
+        return { success: false, error: error.message };
+      }
+    },
+  );
 
   ipcMain.handle('google:executeStructuredQuery', async (event, { projectId, structuredQuery, databaseId }) => {
     try {

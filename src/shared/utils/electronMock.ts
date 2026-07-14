@@ -26,6 +26,9 @@ const mockElectronAPI: ElectronAPI = {
   getDocument: async (_documentPath: string) => {
     return { success: false, error: 'Requires Electron mode' };
   },
+  listSubcollections: async (_documentPath: string) => {
+    return { success: false, error: 'Requires Electron mode' };
+  },
   createDocument: async (_params: CreateDocumentParams) => {
     return { success: false, error: 'Requires Electron mode' };
   },
@@ -36,6 +39,9 @@ const mockElectronAPI: ElectronAPI = {
     return { success: false, error: 'Requires Electron mode' };
   },
   deleteDocument: async (_documentPath: string) => {
+    return { success: false, error: 'Requires Electron mode' };
+  },
+  deleteDocumentFields: async (_params: { documentPath: string; fields: string[] }) => {
     return { success: false, error: 'Requires Electron mode' };
   },
   deleteCollection: async (_collectionPath: string) => {
@@ -103,12 +109,25 @@ const mockElectronAPI: ElectronAPI = {
     console.warn('[Mock] googleGetDocument requires Electron mode');
     return { success: false, error: 'Requires Electron mode' };
   },
+  googleListSubcollections: async (_params: { projectId: string; documentPath: string }) => {
+    console.warn('[Mock] googleListSubcollections requires Electron mode');
+    return { success: false, error: 'Requires Electron mode' };
+  },
   googleExecuteStructuredQuery: async (_params: StructuredQueryParams) => {
     console.warn('[Mock] googleExecuteStructuredQuery');
     return { success: false, error: 'Requires Electron mode' };
   },
   googleSetDocument: async (_params: GoogleSetDocumentParams) => {
     console.warn('[Mock] googleSetDocument');
+    return { success: false, error: 'Requires Electron mode' };
+  },
+  googleDeleteDocumentFields: async (_params: {
+    projectId: string;
+    collectionPath: string;
+    documentId: string;
+    fields: string[];
+  }) => {
+    console.warn('[Mock] googleDeleteDocumentFields');
     return { success: false, error: 'Requires Electron mode' };
   },
   googleDeleteDocument: async (_params: GoogleDeleteDocumentParams) => {

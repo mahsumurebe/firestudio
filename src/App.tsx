@@ -655,6 +655,7 @@ function FirestudioApp() {
               return (
                 <CollectionTab
                   key={activeTab.id}
+                  tabId={activeTab.id}
                   project={project}
                   collectionPath={activeTab.collectionPath}
                   firestoreDatabaseId={activeTab.firestoreDatabaseId}

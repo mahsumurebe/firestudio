@@ -20,8 +20,9 @@ function convertToFirestoreValue(value) {
   }
   if (typeof value === 'object') {
     // Check for special Firestore types
-    if (value._seconds !== undefined) {
-      const date = new Date(value._seconds * 1000);
+    if (value._seconds !== undefined || value.seconds !== undefined) {
+      const seconds = value._seconds ?? value.seconds ?? 0;
+      const date = new Date(seconds * 1000);
       return { timestampValue: date.toISOString() };
     }
     if (value._latitude !== undefined && value._longitude !== undefined) {
@@ -40,6 +41,17 @@ function convertToFirestoreValue(value) {
     return { mapValue: { fields } };
   }
   return { stringValue: String(value) };
+}
+
+/** Convert filter/query values; ISO date strings become Timestamp REST values. */
+function convertFilterValue(value) {
+  if (typeof value === 'string' && (/^\d{4}-\d{2}-\d{2}T/.test(value) || /^\d{4}-\d{2}-\d{2}$/.test(value))) {
+    const date = new Date(value);
+    if (!isNaN(date.getTime())) {
+      return { timestampValue: date.toISOString() };
+    }
+  }
+  return convertToFirestoreValue(value);
 }
 
 /**
@@ -103,6 +115,7 @@ function dataToFirestoreFields(data) {
 
 module.exports = {
   convertToFirestoreValue,
+  convertFilterValue,
   parseFirestoreValue,
   parseFirestoreDocument,
   dataToFirestoreFields,

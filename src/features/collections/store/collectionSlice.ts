@@ -31,8 +31,71 @@ export interface Filter {
 }
 
 export interface SortConfig {
-  field: string | null;
+  field: string;
   direction: 'asc' | 'desc';
+}
+
+/** Normalize legacy single-object sort or array into SortConfig[]. */
+export function normalizeSortConfig(config: unknown): SortConfig[] {
+  if (!config) return [];
+  if (Array.isArray(config)) {
+    return config.filter(
+      (s): s is SortConfig =>
+        !!s && typeof s === 'object' && typeof (s as SortConfig).field === 'string' && !!(s as SortConfig).field,
+    );
+  }
+  if (typeof config === 'object' && config !== null) {
+    const single = config as { field?: string | null; direction?: 'asc' | 'desc' };
+    if (single.field) {
+      return [{ field: single.field, direction: single.direction === 'desc' ? 'desc' : 'asc' }];
+    }
+  }
+  return [];
+}
+
+/**
+ * Toggle / set sort levels for header clicks.
+ * - Without shift: replace with this field (toggle direction if already sole field)
+ * - With shift: append or toggle that field in the list
+ */
+export function applyColumnSortClick(current: SortConfig[], field: string, shiftKey: boolean): SortConfig[] {
+  const sorts = normalizeSortConfig(current);
+  if (!shiftKey) {
+    if (sorts.length === 1 && sorts[0].field === field) {
+      return [{ field, direction: sorts[0].direction === 'asc' ? 'desc' : 'asc' }];
+    }
+    return [{ field, direction: 'asc' }];
+  }
+
+  const idx = sorts.findIndex((s) => s.field === field);
+  if (idx === -1) {
+    return [...sorts, { field, direction: 'asc' }];
+  }
+  const next = [...sorts];
+  next[idx] = {
+    field,
+    direction: next[idx].direction === 'asc' ? 'desc' : 'asc',
+  };
+  return next;
+}
+
+/** Remove a top-level or nested field path (dot-separated) from a document data object. */
+export function deleteNestedField(data: DocumentData, fieldPath: string): void {
+  const parts = fieldPath.split('.').filter(Boolean);
+  if (parts.length === 0) return;
+  if (parts.length === 1) {
+    delete data[parts[0]];
+    return;
+  }
+  let cursor: Record<string, FirestoreValue> | null = data;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const next = cursor?.[parts[i]];
+    if (!next || typeof next !== 'object' || Array.isArray(next)) {
+      return;
+    }
+    cursor = next as Record<string, FirestoreValue>;
+  }
+  if (cursor) delete cursor[parts[parts.length - 1]];
 }
 
 export interface CollectionParams {
@@ -40,10 +103,16 @@ export interface CollectionParams {
   queryMode: 'simple' | 'js';
   jsQuery: string;
   filters: Filter[];
-  sortConfig: SortConfig;
+  /** Ordered sort levels (Firestore multi orderBy). Empty = no sort. */
+  sortConfig: SortConfig[];
   // Runtime state
   documents: Document[];
   loading: boolean;
+  loadingMore: boolean;
+  hasMore: boolean;
+  nextCursor: string | null;
+  /** Google list API page token (when no filter/sort) */
+  pageToken: string | null;
   error: string | null;
   lastFetchedAt?: number;
 }
@@ -165,28 +234,47 @@ interface QueryOptions {
   limit: number;
   where?: Array<{ field: string; op: string; value: unknown }>;
   orderBy?: Array<{ field: string; direction: 'asc' | 'desc' }>;
+  startAfter?: string | { id: string; data?: Record<string, unknown> } | null;
+  pageToken?: string | null;
 }
 
 export const fetchDocuments = createAppAsyncThunk<
-  { documents: Document[] },
-  { project: Project; collection: string; key: string; firestoreDatabaseId?: string }
+  {
+    documents: Document[];
+    append: boolean;
+    hasMore: boolean;
+    nextCursor: string | null;
+    pageToken: string | null;
+  },
+  { project: Project; collection: string; key: string; firestoreDatabaseId?: string; append?: boolean }
 >(
   'collection/fetchDocuments',
-  async ({ project, collection, key, firestoreDatabaseId }, { rejectWithValue, getState, extra }) => {
+  async ({ project, collection, key, firestoreDatabaseId, append = false }, { rejectWithValue, getState, extra }) => {
     const electron = extra.electron.api;
     try {
       const state = getState().collection.cache[key];
       if (!state) return rejectWithValue('State not initialized for this collection view');
 
-      const { limit, queryMode, jsQuery, filters, sortConfig } = state;
+      const { limit, queryMode, jsQuery, filters, sortConfig, nextCursor, pageToken, documents: existingDocs } = state;
 
       let documents: Document[] = [];
+      let hasMore = false;
+      let newCursor: string | null = null;
+      let newPageToken: string | null = null;
       const parsedLimit = typeof limit === 'number' ? limit : parseInt(String(limit), 10) || 50;
 
       if (queryMode === 'js' && jsQuery) {
-        // JS Query Mode
+        // JS Query Mode — no pagination append
+        if (append) {
+          return {
+            documents: [],
+            append: true,
+            hasMore: false,
+            nextCursor: null,
+            pageToken: null,
+          };
+        }
         if (project.authMethod === 'google') {
-          // Google JS Query logic
           const { params, structuredQuery } = getParsedStructuredQuery(jsQuery, collection, parsedLimit);
 
           const result = await electron.googleExecuteStructuredQuery({
@@ -202,14 +290,15 @@ export const fetchDocuments = createAppAsyncThunk<
             params.collection,
             parseFirestoreFields,
           ) as unknown as Document[];
+          hasMore = false;
         } else {
-          // Service Account / Emulator JS Query
           await connectForProject(electron, project, firestoreDatabaseId);
 
           const result = await electron.executeJsQuery({ collectionPath: collection, jsQuery });
           if (!result.success) throw new Error(result.error);
 
           documents = (result.documents || []) as Document[];
+          hasMore = false;
         }
       } else {
         // Simple Mode
@@ -217,15 +306,19 @@ export const fetchDocuments = createAppAsyncThunk<
           limit: parsedLimit,
         };
 
-        // Filters
         if (filters && filters.length > 0) {
           options.where = filters
             .filter((f) => f.field && f.value !== '')
             .map((f) => {
-              let value = f.value;
+              let value: unknown = f.value;
               if (value === 'true') value = true;
               else if (value === 'false') value = false;
-              else if (!isNaN(Number(value)) && value !== '' && typeof value === 'string') value = Number(value);
+              else if (typeof value === 'string' && value.trim() !== '') {
+                const looksLikeDate = /^\d{4}-\d{2}-\d{2}/.test(value);
+                if (!looksLikeDate && !isNaN(Number(value))) {
+                  value = Number(value);
+                }
+              }
 
               return {
                 field: f.field,
@@ -235,14 +328,31 @@ export const fetchDocuments = createAppAsyncThunk<
             });
         }
 
-        // Sort
-        if (sortConfig && sortConfig.field) {
-          options.orderBy = [
-            {
-              field: sortConfig.field,
-              direction: sortConfig.direction || 'asc',
-            },
-          ];
+        const sortLevels = normalizeSortConfig(sortConfig);
+        if (sortLevels.length > 0) {
+          options.orderBy = sortLevels.map((s) => ({
+            field: s.field,
+            direction: s.direction || 'asc',
+          }));
+        }
+
+        if (append) {
+          if (pageToken) {
+            options.pageToken = pageToken;
+          } else if (nextCursor) {
+            const lastDoc = existingDocs.find((d) => d.id === nextCursor) || existingDocs[existingDocs.length - 1];
+            options.startAfter = lastDoc
+              ? { id: lastDoc.id, data: lastDoc.data as Record<string, unknown> }
+              : nextCursor;
+          } else {
+            return {
+              documents: [],
+              append: true,
+              hasMore: false,
+              nextCursor: null,
+              pageToken: null,
+            };
+          }
         }
 
         if (project.authMethod === 'google') {
@@ -254,21 +364,33 @@ export const fetchDocuments = createAppAsyncThunk<
           });
           if (!res.success) throw new Error(res.error);
           documents = (res.documents || []) as Document[];
-          // Google documents might need parsing if raw? checks suggest they are usually parsed by main process or clean.
-          // googleGetDocuments usually returns formatted docs.
+          hasMore = !!res.hasMore;
+          newCursor = res.nextCursor ?? (documents.length ? documents[documents.length - 1].id : null);
+          newPageToken = res.pageToken ?? null;
         } else {
           await connectForProject(electron, project, firestoreDatabaseId);
 
           const res = await electron.getDocuments({
             collectionPath: collection,
-            ...options,
+            limit: options.limit,
+            where: options.where,
+            orderBy: options.orderBy,
+            startAfter: append && nextCursor ? nextCursor : null,
           });
           if (!res.success) throw new Error(res.error);
           documents = (res.documents || []) as Document[];
+          hasMore = !!res.hasMore;
+          newCursor = res.nextCursor ?? (documents.length ? documents[documents.length - 1].id : null);
         }
       }
 
-      return { documents };
+      return {
+        documents,
+        append,
+        hasMore,
+        nextCursor: newCursor,
+        pageToken: newPageToken,
+      };
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
       return rejectWithValue(errorMessage);
@@ -403,11 +525,18 @@ export const addDocument = createAppAsyncThunk<
 );
 
 export const updateDocument = createAppAsyncThunk<
-  { docId: string; docData: DocumentData },
-  { project: Project; collection: string; docId: string; docData: DocumentData; firestoreDatabaseId?: string }
+  { docId: string; docData: DocumentData; replace?: boolean },
+  {
+    project: Project;
+    collection: string;
+    docId: string;
+    docData: DocumentData;
+    firestoreDatabaseId?: string;
+    replace?: boolean;
+  }
 >(
   'collection/updateDocument',
-  async ({ project, collection, docId, docData, firestoreDatabaseId }, { rejectWithValue, extra }) => {
+  async ({ project, collection, docId, docData, firestoreDatabaseId, replace = true }, { rejectWithValue, extra }) => {
     const electron = extra.electron.api;
     try {
       let result;
@@ -429,7 +558,45 @@ export const updateDocument = createAppAsyncThunk<
 
       if (!result?.success) throw new Error(result?.error);
 
-      return { docId, docData };
+      return { docId, docData, replace };
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+      return rejectWithValue(errorMessage);
+    }
+  },
+);
+
+/** Delete one or more fields from a document (supports nested paths like address.city). */
+export const deleteDocumentFields = createAppAsyncThunk<
+  { docId: string; fields: string[] },
+  { project: Project; collection: string; docId: string; fields: string[]; firestoreDatabaseId?: string }
+>(
+  'collection/deleteDocumentFields',
+  async ({ project, collection, docId, fields, firestoreDatabaseId }, { rejectWithValue, extra }) => {
+    const electron = extra.electron.api;
+    const cleaned = fields.map((f) => f.trim()).filter(Boolean);
+    if (cleaned.length === 0) return rejectWithValue('No fields to delete');
+
+    try {
+      let result;
+      if (project.authMethod === 'google') {
+        result = await electron.googleDeleteDocumentFields({
+          projectId: project.projectId,
+          collectionPath: collection,
+          documentId: docId,
+          fields: cleaned,
+          databaseId: getGoogleApiDatabaseId(project, firestoreDatabaseId),
+        });
+      } else {
+        await connectForProject(electron, project, firestoreDatabaseId ?? getActiveFirestoreDatabase(project)?.id);
+        result = await electron.deleteDocumentFields({
+          documentPath: `${collection}/${docId}`,
+          fields: cleaned,
+        });
+      }
+
+      if (!result?.success) throw new Error(result?.error);
+      return { docId, fields: cleaned };
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
       return rejectWithValue(errorMessage);
@@ -777,12 +944,16 @@ const collectionSlice = createSlice({
         state.cache[key] = {
           documents: [],
           loading: false,
+          loadingMore: false,
+          hasMore: true,
+          nextCursor: null,
+          pageToken: null,
           error: null,
           queryMode: 'simple',
           jsQuery: '',
           limit: defaultLimit,
           filters: [],
-          sortConfig: { field: null, direction: 'asc' },
+          sortConfig: [],
           lastFetchedAt: 0,
         };
       }
@@ -803,9 +974,9 @@ const collectionSlice = createSlice({
       const { key, filters } = action.payload;
       if (state.cache[key]) state.cache[key].filters = filters;
     },
-    setCollectionSort: (state, action: PayloadAction<{ key: string; config: SortConfig }>) => {
+    setCollectionSort: (state, action: PayloadAction<{ key: string; config: SortConfig[] }>) => {
       const { key, config } = action.payload;
-      if (state.cache[key]) state.cache[key].sortConfig = config;
+      if (state.cache[key]) state.cache[key].sortConfig = normalizeSortConfig(config);
     },
   },
   extraReducers: (builder) => {
@@ -821,14 +992,29 @@ const collectionSlice = createSlice({
         if (!state.cache[key]) {
           return;
         }
-        state.cache[key].loading = true;
+        if (action.meta.arg.append) {
+          state.cache[key].loadingMore = true;
+        } else {
+          state.cache[key].loading = true;
+        }
         state.cache[key].error = null;
       })
       .addCase(fetchDocuments.fulfilled, (state, action) => {
         const key = action.meta.arg.key;
         if (state.cache[key]) {
+          const { documents, append, hasMore, nextCursor, pageToken } = action.payload;
           state.cache[key].loading = false;
-          state.cache[key].documents = action.payload.documents;
+          state.cache[key].loadingMore = false;
+          if (append) {
+            const existingIds = new Set(state.cache[key].documents.map((d) => d.id));
+            const newDocs = documents.filter((d) => !existingIds.has(d.id));
+            state.cache[key].documents = [...state.cache[key].documents, ...newDocs];
+          } else {
+            state.cache[key].documents = documents;
+          }
+          state.cache[key].hasMore = hasMore;
+          state.cache[key].nextCursor = nextCursor;
+          state.cache[key].pageToken = pageToken;
           state.cache[key].lastFetchedAt = Date.now();
         }
       })
@@ -836,6 +1022,7 @@ const collectionSlice = createSlice({
         const key = action.meta.arg.key;
         if (state.cache[key]) {
           state.cache[key].loading = false;
+          state.cache[key].loadingMore = false;
           state.cache[key].error = action.payload as string;
         }
       })
@@ -853,14 +1040,26 @@ const collectionSlice = createSlice({
 
       // Update Document
       .addCase(updateDocument.fulfilled, (state, action) => {
-        const { docId, docData } = action.payload;
-        // Update in all caches that contain this document
+        const { docId, docData, replace } = action.payload;
         Object.values(state.cache).forEach((params) => {
           const docIndex = params.documents.findIndex((d) => d.id === docId);
           if (docIndex !== -1) {
-            // Merge data
-            params.documents[docIndex].data = { ...params.documents[docIndex].data, ...docData };
+            params.documents[docIndex].data = replace ? docData : { ...params.documents[docIndex].data, ...docData };
           }
+        });
+      })
+
+      // Delete Document Fields
+      .addCase(deleteDocumentFields.fulfilled, (state, action) => {
+        const { docId, fields } = action.payload;
+        Object.values(state.cache).forEach((params) => {
+          const docIndex = params.documents.findIndex((d) => d.id === docId);
+          if (docIndex === -1) return;
+          const data = { ...params.documents[docIndex].data };
+          for (const fieldPath of fields) {
+            deleteNestedField(data, fieldPath);
+          }
+          params.documents[docIndex].data = data;
         });
       })
 
@@ -896,12 +1095,16 @@ export const {
 const defaultCollectionState: CollectionParams = {
   documents: [],
   loading: false,
+  loadingMore: false,
+  hasMore: true,
+  nextCursor: null,
+  pageToken: null,
   error: null,
   queryMode: 'simple',
   jsQuery: '',
   limit: 50,
   filters: [],
-  sortConfig: { field: null, direction: 'asc' },
+  sortConfig: [],
 };
 
 export const selectCollectionState = (state: RootState, key: string): CollectionParams =>

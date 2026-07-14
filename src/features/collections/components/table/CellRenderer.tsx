@@ -40,6 +40,7 @@ interface CellRendererProps {
     originalValue: FirestoreValue;
   }) => void;
   setTempDateValue: (value: string) => void;
+  onContextMenu?: (e: React.MouseEvent<HTMLElement>) => void;
 }
 
 const CellRenderer: React.FC<CellRendererProps> = ({
@@ -67,6 +68,7 @@ const CellRenderer: React.FC<CellRendererProps> = ({
   setDateMenuAnchor,
   setDateMenuData,
   setTempDateValue,
+  onContextMenu,
 }) => {
   const theme = useTheme();
   const cellRef = useRef<HTMLDivElement>(null);
@@ -122,6 +124,7 @@ const CellRenderer: React.FC<CellRendererProps> = ({
       title={typeof displayValue === 'string' ? displayValue : String(displayValue)}
       onClick={() => onEdit(docId, field, value, true)} // Select cell
       onDoubleClick={() => !isEditing && onDoubleClick(docId, field, value)}
+      onContextMenu={onContextMenu}
       style={{
         padding: '6px 8px',
         borderBottom: cellBorder,

@@ -33,6 +33,28 @@ function getDb() {
   return dbRef;
 }
 
+function isIsoDateString(value) {
+  if (typeof value !== 'string') return false;
+  if (!/^\d{4}-\d{2}-\d{2}/.test(value)) return false;
+  const date = new Date(value);
+  return !isNaN(date.getTime());
+}
+
+/** Coerce filter values so Timestamp fields match Admin SDK types. */
+function coerceQueryValue(value) {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const seconds = value._seconds ?? value.seconds;
+    if (typeof seconds === 'number' && adminRef?.firestore?.Timestamp) {
+      const nanos = value._nanoseconds ?? value.nanoseconds ?? 0;
+      return adminRef.firestore.Timestamp.fromMillis(seconds * 1000 + Math.floor(nanos / 1e6));
+    }
+  }
+  if (isIsoDateString(value) && adminRef?.firestore?.Timestamp) {
+    return adminRef.firestore.Timestamp.fromDate(new Date(value));
+  }
+  return value;
+}
+
 /**
  * Registers all Firestore IPC handlers
  */
@@ -48,28 +70,56 @@ function registerHandlers() {
     }
   });
 
-  // Get documents with pagination
-  ipcMain.handle('firestore:getDocuments', async (event, { collectionPath, limit = 50, startAfter = null }) => {
-    try {
-      if (!dbRef) throw new Error('Not connected to Firebase');
+  // Get documents with pagination, optional where + multi orderBy
+  ipcMain.handle(
+    'firestore:getDocuments',
+    async (event, { collectionPath, limit = 50, startAfter = null, where = null, orderBy = null }) => {
+      try {
+        if (!dbRef) throw new Error('Not connected to Firebase');
 
-      let query = dbRef.collection(collectionPath).limit(limit);
-      if (startAfter) {
-        const startDoc = await dbRef.collection(collectionPath).doc(startAfter).get();
-        if (startDoc.exists) query = query.startAfter(startDoc);
+        let query = dbRef.collection(collectionPath);
+
+        if (Array.isArray(where) && where.length > 0) {
+          for (const w of where) {
+            if (!w?.field) continue;
+            query = query.where(w.field, w.op || w.operator || '==', coerceQueryValue(w.value));
+          }
+        }
+
+        if (Array.isArray(orderBy) && orderBy.length > 0) {
+          for (const o of orderBy) {
+            if (!o?.field) continue;
+            query = query.orderBy(o.field, o.direction === 'desc' ? 'desc' : 'asc');
+          }
+        } else if (orderBy && typeof orderBy === 'object' && orderBy.field) {
+          query = query.orderBy(orderBy.field, orderBy.direction === 'desc' ? 'desc' : 'asc');
+        }
+
+        if (startAfter) {
+          const startDoc = await dbRef.collection(collectionPath).doc(startAfter).get();
+          if (startDoc.exists) query = query.startAfter(startDoc);
+        }
+
+        query = query.limit(limit);
+
+        const snapshot = await query.get();
+        const documents = [];
+        snapshot.forEach((doc) => {
+          documents.push({ id: doc.id, data: doc.data(), path: doc.ref.path });
+        });
+
+        const lastVisible = snapshot.docs[snapshot.docs.length - 1];
+        return {
+          success: true,
+          documents,
+          hasMore: snapshot.size >= limit,
+          nextCursor: lastVisible ? lastVisible.id : null,
+        };
+      } catch (error) {
+        return { success: false, error: error.message };
       }
-
-      const snapshot = await query.get();
-      const documents = [];
-      snapshot.forEach((doc) => {
-        documents.push({ id: doc.id, data: doc.data(), path: doc.ref.path });
-      });
-
-      return { success: true, documents };
-    } catch (error) {
-      return { success: false, error: error.message };
-    }
-  });
+    },
+  );
 
   // Get single document
   ipcMain.handle('firestore:getDocument', async (event, documentPath) => {
@@ -88,6 +138,20 @@ function registerHandlers() {
           subcollections: subcollections.map((col) => col.id),
         },
       };
+    } catch (error) {
+      return { success: false, error: error.message };
+    }
+  });
+
+  // List subcollections under a document
+  ipcMain.handle('firestore:listSubcollections', async (event, documentPath) => {
+    try {
+      if (!dbRef) throw new Error('Not connected to Firebase');
+      if (!documentPath || typeof documentPath !== 'string') {
+        return { success: false, error: 'Invalid document path' };
+      }
+      const subcollections = await dbRef.doc(documentPath).listCollections();
+      return { success: true, subcollections: subcollections.map((col) => col.id) };
     } catch (error) {
       return { success: false, error: error.message };
     }
@@ -118,6 +182,32 @@ function registerHandlers() {
     }
   });
 
+  // Delete fields from a document (FieldValue.delete)
+  ipcMain.handle('firestore:deleteDocumentFields', async (event, { documentPath, fields }) => {
+    try {
+      if (!dbRef) throw new Error('Not connected to Firebase');
+      if (!Array.isArray(fields) || fields.length === 0) {
+        return { success: false, error: 'No fields to delete' };
+      }
+      if (!adminRef?.firestore?.FieldValue) {
+        return { success: false, error: 'FieldValue unavailable' };
+      }
+      const updates = {};
+      for (const field of fields) {
+        if (typeof field === 'string' && field.trim()) {
+          updates[field.trim()] = adminRef.firestore.FieldValue.delete();
+        }
+      }
+      if (Object.keys(updates).length === 0) {
+        return { success: false, error: 'No valid fields to delete' };
+      }
+      await dbRef.doc(documentPath).update(updates);
+      return { success: true };
+    } catch (error) {
+      return { success: false, error: error.message };
+    }
+  });
+
   // Set document (overwrite)
   ipcMain.handle('firestore:setDocument', async (event, { documentPath, data }) => {
     try {
@@ -140,7 +230,7 @@ function registerHandlers() {
     }
   });
 
-  // Run query
+  // Run query (legacy; supports single orderBy object or array)
   ipcMain.handle('firestore:query', async (event, { collectionPath, queries, orderBy, limit = 50 }) => {
     try {
       if (!dbRef) throw new Error('Not connected to Firebase');
@@ -148,10 +238,16 @@ function registerHandlers() {
 
       if (queries?.length > 0) {
         for (const q of queries) {
-          query = query.where(q.field, q.operator, q.value);
+          query = query.where(q.field, q.operator, coerceQueryValue(q.value));
         }
       }
-      if (orderBy) query = query.orderBy(orderBy.field, orderBy.direction || 'asc');
+      if (Array.isArray(orderBy)) {
+        for (const o of orderBy) {
+          if (o?.field) query = query.orderBy(o.field, o.direction || 'asc');
+        }
+      } else if (orderBy?.field) {
+        query = query.orderBy(orderBy.field, orderBy.direction || 'asc');
+      }
       query = query.limit(limit);
 
       const snapshot = await query.get();

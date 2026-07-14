@@ -1,8 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Box, useTheme } from '@mui/material';
+import { Box, CircularProgress, Menu, MenuItem, ListItemText, useTheme } from '@mui/material';
 import { isFirestoreTimestamp, isUnixTimestampMs } from '../../../shared/utils/dateUtils';
 import { FirestoreValue } from '../../../shared/utils/firestoreUtils';
-import { Document } from '../store/collectionSlice';
+import { Document, SortConfig } from '../store/collectionSlice';
 import { TableThemeColors } from '../../../app/theme';
 
 // Sub-components
@@ -12,10 +12,10 @@ import EditDialog from './table/EditDialog';
 import BooleanPopover from './table/BooleanPopover';
 import DatePopover from './table/DatePopover';
 
-const MAX_VISIBLE_ROWS = 100;
 const LONG_TEXT_THRESHOLD = 50;
 
 interface TableViewProps {
+  collectionPath: string;
   documents: Document[];
   visibleFields: string[];
   editingCell: { docId: string; field: string } | null;
@@ -31,9 +31,18 @@ interface TableViewProps {
   formatValue: (value: FirestoreValue, type: string) => string;
   selectedRows: string[];
   setSelectedRows: React.Dispatch<React.SetStateAction<string[]>>;
+  onLoadSubcollections: (documentPath: string) => Promise<string[]>;
+  onNavigateToCollection: (collectionPath: string) => void;
+  sortConfig?: SortConfig[];
+  onSortColumn?: (field: string, shiftKey: boolean) => void;
+  onDeleteField?: (docId: string, fieldPath: string) => void;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
 }
 
 const TableView: React.FC<TableViewProps> = ({
+  collectionPath,
   documents,
   visibleFields,
   editingCell,
@@ -49,6 +58,14 @@ const TableView: React.FC<TableViewProps> = ({
   formatValue,
   selectedRows,
   setSelectedRows,
+  onLoadSubcollections,
+  onNavigateToCollection,
+  sortConfig = [],
+  onSortColumn,
+  onDeleteField,
+  hasMore = false,
+  loadingMore = false,
+  onLoadMore,
 }) => {
   const theme = useTheme();
   const resizingRef = useRef<{ field: string; startX: number; startWidth: number } | null>(null);
@@ -80,8 +97,49 @@ const TableView: React.FC<TableViewProps> = ({
   }>({ docId: '', field: '', value: '', originalValue: null });
   const [tempDateValue, setTempDateValue] = useState('');
 
+  const [subMenuAnchor, setSubMenuAnchor] = useState<HTMLElement | null>(null);
+  const [subMenuDocId, setSubMenuDocId] = useState<string | null>(null);
+  const [subMenuItems, setSubMenuItems] = useState<string[]>([]);
+  const [subMenuLoading, setSubMenuLoading] = useState(false);
+
+  const [fieldMenuAnchor, setFieldMenuAnchor] = useState<HTMLElement | null>(null);
+  const [fieldMenuTarget, setFieldMenuTarget] = useState<{ docId: string; field: string } | null>(null);
+
+  const loadMoreRef = useRef<HTMLDivElement | null>(null);
+  const scrollRootRef = useRef<HTMLDivElement | null>(null);
   const tableColors: TableThemeColors = theme.custom.table;
   const cellBorder = `1px solid ${tableColors.border}`;
+
+  const handleOpenFieldMenu = (e: React.MouseEvent<HTMLElement>, docId: string, field: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setFieldMenuAnchor(e.currentTarget);
+    setFieldMenuTarget({ docId, field });
+    setSelectedCell({ docId, field });
+  };
+
+  const handleOpenSubcollections = async (event: React.MouseEvent<HTMLElement>, docId: string) => {
+    event.stopPropagation();
+    setSubMenuAnchor(event.currentTarget);
+    setSubMenuDocId(docId);
+    setSubMenuItems([]);
+    setSubMenuLoading(true);
+    try {
+      const subs = await onLoadSubcollections(`${collectionPath}/${docId}`);
+      setSubMenuItems(subs);
+    } catch {
+      setSubMenuItems([]);
+    } finally {
+      setSubMenuLoading(false);
+    }
+  };
+
+  const handleCloseSubMenu = () => {
+    setSubMenuAnchor(null);
+    setSubMenuDocId(null);
+    setSubMenuItems([]);
+    setSubMenuLoading(false);
+  };
 
   // --- Helpers ---
 
@@ -171,12 +229,11 @@ const TableView: React.FC<TableViewProps> = ({
 
   const handleSelectAll = (e: React.ChangeEvent<HTMLInputElement>) => {
     e.stopPropagation();
-    const displayedDocs = documents.slice(0, MAX_VISIBLE_ROWS);
-    const allSelected = displayedDocs.length > 0 && displayedDocs.every((doc) => selectedRows?.includes(doc.id));
-    if (allSelected) {
+    const allSelectedNow = documents.length > 0 && documents.every((doc) => selectedRows?.includes(doc.id));
+    if (allSelectedNow) {
       setSelectedRows?.([]);
     } else {
-      setSelectedRows?.(displayedDocs.map((doc) => doc.id));
+      setSelectedRows?.(documents.map((doc) => doc.id));
     }
   };
 
@@ -230,28 +287,43 @@ const TableView: React.FC<TableViewProps> = ({
     }
   }, [editingCell]);
 
-  const displayedDocs = documents.slice(0, MAX_VISIBLE_ROWS);
-  const allSelected = displayedDocs.length > 0 && displayedDocs.every((doc) => selectedRows?.includes(doc.id));
-  const someSelected = displayedDocs.some((doc) => selectedRows?.includes(doc.id)) && !allSelected;
+  // Infinite scroll sentinel
+  useEffect(() => {
+    const el = loadMoreRef.current;
+    if (!el || !onLoadMore || !hasMore) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting && !loadingMore) onLoadMore();
+      },
+      { root: scrollRootRef.current, rootMargin: '120px', threshold: 0 },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [onLoadMore, hasMore, loadingMore, documents.length]);
+
+  // Delete key removes selected field
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (editingCell || editDialogOpen) return;
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedCell?.docId && selectedCell?.field) {
+        const target = e.target as HTMLElement | null;
+        if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+          return;
+        }
+        e.preventDefault();
+        onDeleteField?.(selectedCell.docId, selectedCell.field);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedCell, editingCell, editDialogOpen, onDeleteField]);
+
+  const allSelected = documents.length > 0 && documents.every((doc) => selectedRows?.includes(doc.id));
+  const someSelected = documents.some((doc) => selectedRows?.includes(doc.id)) && !allSelected;
   const gridColumns = `40px ${getColWidth('__docId__')}px ${visibleFields.map((f) => `${getColWidth(f)}px`).join(' ')}`;
 
   return (
-    <Box sx={{ flexGrow: 1, overflow: 'auto', position: 'relative', bgcolor: tableColors.rowBg }}>
-      {documents.length > MAX_VISIBLE_ROWS && (
-        <Box
-          sx={{
-            p: 0.5,
-            backgroundColor: theme.palette.warning.main,
-            color: theme.palette.warning.contrastText || '#000',
-            fontSize: '0.75rem',
-            textAlign: 'center',
-            fontWeight: 500,
-          }}
-        >
-          Showing first {MAX_VISIBLE_ROWS} of {documents.length} rows for performance
-        </Box>
-      )}
-
+    <Box ref={scrollRootRef} sx={{ flexGrow: 1, overflow: 'auto', position: 'relative', bgcolor: tableColors.rowBg }}>
       <div
         style={{
           display: 'grid',
@@ -267,11 +339,13 @@ const TableView: React.FC<TableViewProps> = ({
           someSelected={someSelected}
           onSelectAll={handleSelectAll}
           onResizeStart={handleResizeStart}
+          onSortColumn={onSortColumn}
+          sortConfig={sortConfig}
           cellBorder={cellBorder}
           tableColors={tableColors}
         />
 
-        {displayedDocs.map((doc, rowIndex) => (
+        {documents.map((doc, rowIndex) => (
           <TableRow
             key={doc.id}
             doc={doc}
@@ -297,6 +371,8 @@ const TableView: React.FC<TableViewProps> = ({
             setDateMenuAnchor={setDateMenuAnchor}
             setDateMenuData={setDateMenuData}
             setTempDateValue={setTempDateValue}
+            onOpenSubcollections={handleOpenSubcollections}
+            onFieldContextMenu={handleOpenFieldMenu}
           />
         ))}
       </div>
@@ -304,6 +380,74 @@ const TableView: React.FC<TableViewProps> = ({
       {documents.length === 0 && (
         <Box sx={{ p: 4, textAlign: 'center', color: 'text.secondary' }}>No documents found</Box>
       )}
+
+      <Box ref={loadMoreRef} sx={{ py: 1, textAlign: 'center', minHeight: 28 }}>
+        {loadingMore && <CircularProgress size={18} />}
+        {!loadingMore && hasMore && (
+          <Box component="span" sx={{ fontSize: '0.75rem', color: 'text.secondary' }}>
+            Scroll for more…
+          </Box>
+        )}
+        {!hasMore && documents.length > 0 && (
+          <Box component="span" sx={{ fontSize: '0.75rem', color: 'text.secondary' }}>
+            End of results
+          </Box>
+        )}
+      </Box>
+
+      <Menu
+        anchorEl={fieldMenuAnchor}
+        open={Boolean(fieldMenuAnchor)}
+        onClose={() => {
+          setFieldMenuAnchor(null);
+          setFieldMenuTarget(null);
+        }}
+      >
+        <MenuItem
+          disabled={!fieldMenuTarget || fieldMenuTarget.field === undefined}
+          onClick={() => {
+            if (!fieldMenuTarget) return;
+            const { docId, field } = fieldMenuTarget;
+            setFieldMenuAnchor(null);
+            setFieldMenuTarget(null);
+            onDeleteField?.(docId, field);
+          }}
+        >
+          <ListItemText primary="Delete field" primaryTypographyProps={{ fontSize: '0.8rem' }} />
+        </MenuItem>
+      </Menu>
+
+      <Menu
+        anchorEl={subMenuAnchor}
+        open={Boolean(subMenuAnchor)}
+        onClose={handleCloseSubMenu}
+        anchorOrigin={{ vertical: 'bottom', horizontal: 'left' }}
+      >
+        {subMenuLoading && (
+          <MenuItem disabled>
+            <CircularProgress size={14} sx={{ mr: 1 }} />
+            <ListItemText primary="Loading…" primaryTypographyProps={{ fontSize: '0.8rem' }} />
+          </MenuItem>
+        )}
+        {!subMenuLoading && subMenuItems.length === 0 && (
+          <MenuItem disabled>
+            <ListItemText primary="No subcollections" primaryTypographyProps={{ fontSize: '0.8rem' }} />
+          </MenuItem>
+        )}
+        {!subMenuLoading &&
+          subMenuItems.map((subId) => (
+            <MenuItem
+              key={subId}
+              onClick={() => {
+                if (!subMenuDocId) return;
+                handleCloseSubMenu();
+                onNavigateToCollection(`${collectionPath}/${subMenuDocId}/${subId}`);
+              }}
+            >
+              <ListItemText primary={subId} primaryTypographyProps={{ fontSize: '0.8rem' }} />
+            </MenuItem>
+          ))}
+      </Menu>
 
       <EditDialog
         open={editDialogOpen}

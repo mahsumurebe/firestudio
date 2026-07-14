@@ -4,6 +4,8 @@
 interface FirestoreDocument {
   id: string;
   data: Record<string, unknown>;
+  path?: string;
+  subcollections?: string[];
 }
 
 interface FirestoreCollection {
@@ -50,6 +52,7 @@ interface AuthUser {
 interface GetDocumentsParams {
   collectionPath: string;
   limit?: number;
+  startAfter?: string | null;
   where?: Array<{ field: string; op: string; value: unknown }>;
   orderBy?: Array<{ field: string; direction: 'asc' | 'desc' }>;
 }
@@ -71,6 +74,8 @@ interface GoogleGetDocumentsParams {
   limit?: number;
   where?: Array<{ field: string; op: string; value: unknown }>;
   orderBy?: Array<{ field: string; direction: 'asc' | 'desc' }>;
+  startAfter?: string | { id: string; data?: Record<string, unknown> } | null;
+  pageToken?: string | null;
   /** Firestore database ID, e.g. "(default)" or a custom database name */
   databaseId?: string;
 }
@@ -216,14 +221,32 @@ interface ElectronAPI {
 
   // Firestore
   getCollections: () => Promise<{ success: boolean; collections?: FirestoreCollection[]; error?: string }>;
-  getDocuments: (
-    params: GetDocumentsParams,
-  ) => Promise<{ success: boolean; documents?: FirestoreDocument[]; error?: string }>;
-  getDocument: (documentPath: string) => Promise<{ success: boolean; data?: Record<string, unknown>; error?: string }>;
+  getDocuments: (params: GetDocumentsParams) => Promise<{
+    success: boolean;
+    documents?: FirestoreDocument[];
+    hasMore?: boolean;
+    nextCursor?: string | null;
+    pageToken?: string | null;
+    error?: string;
+  }>;
+  getDocument: (documentPath: string) => Promise<{
+    success: boolean;
+    document?: FirestoreDocument;
+    error?: string;
+  }>;
+  listSubcollections: (documentPath: string) => Promise<{
+    success: boolean;
+    subcollections?: string[];
+    error?: string;
+  }>;
   createDocument: (params: CreateDocumentParams) => Promise<{ success: boolean; error?: string }>;
   updateDocument: (params: SetDocumentParams) => Promise<{ success: boolean; error?: string }>;
   setDocument: (params: SetDocumentParams) => Promise<{ success: boolean; error?: string }>;
   deleteDocument: (documentPath: string) => Promise<{ success: boolean; error?: string }>;
+  deleteDocumentFields: (params: {
+    documentPath: string;
+    fields: string[];
+  }) => Promise<{ success: boolean; error?: string }>;
   deleteCollection: (collectionPath: string) => Promise<{ success: boolean; error?: string }>;
 
   // Query
@@ -249,15 +272,32 @@ interface ElectronAPI {
     parent?: string;
     databaseId?: string;
   }) => Promise<{ success: boolean; collections?: FirestoreCollection[]; error?: string }>;
-  googleGetDocuments: (
-    params: GoogleGetDocumentsParams,
-  ) => Promise<{ success: boolean; documents?: FirestoreDocument[]; error?: string }>;
+  googleGetDocuments: (params: GoogleGetDocumentsParams) => Promise<{
+    success: boolean;
+    documents?: FirestoreDocument[];
+    hasMore?: boolean;
+    nextCursor?: string | null;
+    pageToken?: string | null;
+    error?: string;
+  }>;
   googleGetDocument: (params: {
     projectId: string;
     documentPath: string;
     databaseId?: string;
-  }) => Promise<{ success: boolean; document?: Record<string, unknown>; error?: string }>;
+  }) => Promise<{ success: boolean; document?: FirestoreDocument; error?: string }>;
+  googleListSubcollections: (params: {
+    projectId: string;
+    documentPath: string;
+    databaseId?: string;
+  }) => Promise<{ success: boolean; subcollections?: string[]; error?: string }>;
   googleSetDocument: (params: GoogleSetDocumentParams) => Promise<{ success: boolean; error?: string }>;
+  googleDeleteDocumentFields: (params: {
+    projectId: string;
+    collectionPath: string;
+    documentId: string;
+    fields: string[];
+    databaseId?: string;
+  }) => Promise<{ success: boolean; error?: string }>;
   googleDeleteDocument: (params: GoogleDeleteDocumentParams) => Promise<{ success: boolean; error?: string }>;
   googleExecuteStructuredQuery: (
     params: StructuredQueryParams,

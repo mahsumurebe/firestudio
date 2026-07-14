@@ -16,17 +16,21 @@ import {
   DialogContentText,
   DialogActions,
   Button,
+  Breadcrumbs,
+  Link,
 } from '@mui/material';
-import { Storage as CollectionIcon } from '@mui/icons-material';
+import { Storage as CollectionIcon, NavigateNext as NavigateNextIcon } from '@mui/icons-material';
 
 // Context
 import { useSelector, useDispatch } from 'react-redux';
 import { toggleFavorite, selectIsFavorite } from '../../../app/store/slices/favoritesSlice';
 import { selectSettings, SettingsState } from '../../../app/store/slices/settingsSlice';
+import { updateTabCollectionPath } from '../../../app/store/slices/uiSlice';
 import {
   updateDocument,
   addDocument,
   deleteDocument,
+  deleteDocumentFields,
   fetchDocuments,
   importCollection,
   exportCollection,
@@ -41,12 +45,15 @@ import {
   DocumentData,
   Filter,
   SortConfig,
+  normalizeSortConfig,
+  applyColumnSortClick,
 } from '../store/collectionSlice';
 import { RootState, AppDispatch } from '../../../app/store';
 import { Project } from '../../projects/store/projectsSlice';
 import { buildCollectionStateKey } from '../../projects/utils/firestoreDatabaseUtils';
 import { FirestoreValue } from '../../../shared/utils/firestoreUtils';
 import { isFirestoreTimestamp, isIsoDateString, isUnixTimestampMs } from '../../../shared/utils/dateUtils';
+import { buildPathBreadcrumbs, listSubcollections } from '../services/subcollectionService';
 
 // Utilities
 import {
@@ -84,6 +91,7 @@ interface EditingCell {
 }
 
 interface CollectionTabProps {
+  tabId: string;
   project: Project;
   collectionPath: string;
   /** Service account: FirestoreDatabase.id for this tab */
@@ -94,7 +102,13 @@ interface CollectionTabProps {
 /**
  * CollectionTab - Main component for Firestore collection management
  */
-const CollectionTab: React.FC<CollectionTabProps> = ({ project, collectionPath, firestoreDatabaseId, showMessage }) => {
+const CollectionTab: React.FC<CollectionTabProps> = ({
+  tabId,
+  project,
+  collectionPath,
+  firestoreDatabaseId,
+  showMessage,
+}) => {
   // Theme
   const theme = useTheme();
   const dispatch = useDispatch<AppDispatch>();
@@ -115,12 +129,15 @@ const CollectionTab: React.FC<CollectionTabProps> = ({ project, collectionPath, 
   const {
     documents = [],
     loading = false,
+    loadingMore = false,
+    hasMore = false,
     limit = 50,
     jsQuery = '',
     filters = [],
-    sortConfig = { field: null, direction: 'asc' },
+    sortConfig: rawSortConfig = [],
     queryMode = 'simple',
   } = collectionData || {};
+  const sortConfig = normalizeSortConfig(rawSortConfig);
 
   const initialFetchRef = useRef<{ key: string; inFlight: boolean; done: boolean }>({
     key: '',
@@ -211,7 +228,7 @@ const CollectionTab: React.FC<CollectionTabProps> = ({ project, collectionPath, 
   );
 
   const syncJsQuery = useCallback(
-    (nextFilters: Filter[], nextSort: SortConfig) => {
+    (nextFilters: Filter[], nextSort: SortConfig[]) => {
       const query = generateJsQueryFromSimpleParams(collectionPath, nextFilters, nextSort, limit);
       dispatch(setCollectionJsQuery({ key: collectionKey, query }));
     },
@@ -227,7 +244,7 @@ const CollectionTab: React.FC<CollectionTabProps> = ({ project, collectionPath, 
   );
 
   const setSortConfig = useCallback(
-    (config: SortConfig) => {
+    (config: SortConfig[]) => {
       dispatch(setCollectionSort({ key: collectionKey, config }));
       syncJsQuery(filters, config);
     },
@@ -244,6 +261,71 @@ const CollectionTab: React.FC<CollectionTabProps> = ({ project, collectionPath, 
       showError(error);
     }
   }, [dispatch, project, collectionPath, collectionKey, firestoreDatabaseId, showError]);
+
+  const loadMoreDocuments = useCallback(async () => {
+    if (loading || loadingMore || !hasMore || queryMode === 'js') return;
+    try {
+      await dispatch(
+        fetchDocuments({
+          project,
+          collection: collectionPath,
+          key: collectionKey,
+          firestoreDatabaseId,
+          append: true,
+        }),
+      ).unwrap();
+    } catch (error) {
+      showError(error);
+    }
+  }, [
+    loading,
+    loadingMore,
+    hasMore,
+    queryMode,
+    dispatch,
+    project,
+    collectionPath,
+    collectionKey,
+    firestoreDatabaseId,
+    showError,
+  ]);
+
+  const handleDeleteField = useCallback(
+    async (docId: string, fieldPath: string) => {
+      if (!docId || !fieldPath) return;
+      const confirmed = window.confirm(`Delete field "${fieldPath}" from document "${docId}"?`);
+      if (!confirmed) return;
+      try {
+        await dispatch(
+          deleteDocumentFields({
+            project,
+            collection: collectionPath,
+            docId,
+            fields: [fieldPath],
+            firestoreDatabaseId,
+          }),
+        ).unwrap();
+        showMessage?.(`Deleted field ${fieldPath}`, 'success');
+      } catch (error) {
+        showError(error);
+      }
+    },
+    [dispatch, project, collectionPath, firestoreDatabaseId, showMessage, showError],
+  );
+
+  const handleSortColumn = useCallback(
+    (field: string, shiftKey: boolean) => {
+      const next = applyColumnSortClick(sortConfig, field, shiftKey);
+      setSortConfig(next);
+      // Defer fetch so Redux sort state is committed first
+      queueMicrotask(() => {
+        void dispatch(fetchDocuments({ project, collection: collectionPath, key: collectionKey, firestoreDatabaseId }))
+          .unwrap()
+          .catch(showError);
+      });
+    },
+    [sortConfig, setSortConfig, dispatch, project, collectionPath, collectionKey, firestoreDatabaseId, showError],
+  );
 
   // Execute JS Query (Same thunk, just ensures state is ready)
   const executeJsQuery = useCallback(async () => {
@@ -416,15 +498,16 @@ const CollectionTab: React.FC<CollectionTabProps> = ({ project, collectionPath, 
 
   const visibleFields = useMemo(() => getVisibleFields(allFields, hiddenColumns), [allFields, hiddenColumns]);
 
-  // Only use searchText for local filtering - filters are applied server-side
+  // Search is client-side; field filters/sort are applied server-side on fetch.
+  // Also apply client sort so search results stay ordered and timestamps compare correctly.
   const filteredDocs = useMemo(
     () =>
       processDocuments(documents, {
         filters: [],
         searchText: filterText,
-        sortConfig: { field: '', direction: 'asc' },
+        sortConfig,
       }),
-    [documents, filterText],
+    [documents, filterText, sortConfig],
   );
 
   // Event Handlers
@@ -456,6 +539,85 @@ const CollectionTab: React.FC<CollectionTabProps> = ({ project, collectionPath, 
   const toggleNode = useCallback((path: string) => {
     setExpandedNodes((prev) => ({ ...prev, [path]: !prev[path] }));
   }, []);
+
+  const pathBreadcrumbs = useMemo(() => buildPathBreadcrumbs(collectionPath), [collectionPath]);
+  const [pathEditing, setPathEditing] = useState(false);
+  const [pathEditValue, setPathEditValue] = useState(collectionPath);
+  const pathEditCancelRef = useRef(false);
+
+  useEffect(() => {
+    if (!pathEditing) setPathEditValue(collectionPath);
+  }, [collectionPath, pathEditing]);
+
+  const navigateToCollection = useCallback(
+    (rawPath: string, options?: { fromEdit?: boolean }): boolean => {
+      const nextPath = rawPath
+        .trim()
+        .replace(/^\/+|\/+$/g, '')
+        .replace(/\/+/g, '/');
+      if (!nextPath) {
+        if (options?.fromEdit) showMessage?.('Enter a collection path', 'warning');
+        return false;
+      }
+      const parts = nextPath.split('/').filter(Boolean);
+      // Collection paths have an odd number of segments: col / doc / col
+      if (parts.length % 2 === 0) {
+        showMessage?.('Path must end with a collection (e.g. users or users/uid/posts)', 'warning');
+        return false;
+      }
+      if (nextPath === collectionPath) {
+        setPathEditing(false);
+        setPathEditValue(collectionPath);
+        return true;
+      }
+
+      dispatch(updateTabCollectionPath({ tabId, collectionPath: nextPath }));
+      setExpandedNodes({ [nextPath]: true });
+      setSelectedRows([]);
+      setEditingCell(null);
+      setFilterText('');
+      setPathEditing(false);
+      setPathEditValue(nextPath);
+      return true;
+    },
+    [collectionPath, dispatch, tabId, showMessage],
+  );
+
+  const startPathEdit = useCallback(() => {
+    pathEditCancelRef.current = false;
+    setPathEditValue(collectionPath);
+    setPathEditing(true);
+  }, [collectionPath]);
+
+  const cancelPathEdit = useCallback(() => {
+    pathEditCancelRef.current = true;
+    setPathEditing(false);
+    setPathEditValue(collectionPath);
+  }, [collectionPath]);
+
+  const commitPathEdit = useCallback(() => {
+    if (pathEditCancelRef.current) {
+      pathEditCancelRef.current = false;
+      return;
+    }
+    const ok = navigateToCollection(pathEditValue, { fromEdit: true });
+    if (!ok) {
+      setPathEditValue(collectionPath);
+      setPathEditing(false);
+    }
+  }, [navigateToCollection, pathEditValue, collectionPath]);
+
+  const loadDocumentSubcollections = useCallback(
+    async (documentPath: string) => {
+      try {
+        return await listSubcollections(project, documentPath, firestoreDatabaseId);
+      } catch (error: unknown) {
+        showError(error);
+        return [] as string[];
+      }
+    },
+    [project, firestoreDatabaseId, showError],
+  );
 
   // Cell Editing Handlers
   const handleCellEdit = useCallback((docId: string | null, field: string | null, value: FirestoreValue) => {
@@ -512,7 +674,23 @@ const CollectionTab: React.FC<CollectionTabProps> = ({ project, collectionPath, 
         return;
       }
 
-      const newData = { ...doc.data, [field]: newValue };
+      const newData = { ...doc.data };
+      if (field.includes('.')) {
+        const parts = field.split('.');
+        let cursor: Record<string, FirestoreValue> = newData;
+        for (let i = 0; i < parts.length - 1; i++) {
+          const key = parts[i];
+          const next = cursor[key];
+          if (!next || typeof next !== 'object' || Array.isArray(next)) {
+            cursor[key] = {};
+          }
+          cursor[key] = { ...(cursor[key] as Record<string, FirestoreValue>) };
+          cursor = cursor[key] as Record<string, FirestoreValue>;
+        }
+        cursor[parts[parts.length - 1]] = newValue;
+      } else {
+        newData[field] = newValue;
+      }
 
       try {
         await dispatch(
@@ -522,6 +700,7 @@ const CollectionTab: React.FC<CollectionTabProps> = ({ project, collectionPath, 
             docId,
             docData: newData,
             firestoreDatabaseId,
+            replace: true,
           }),
         ).unwrap();
         showMessage?.(`Updated document ${docId}`, 'success');
@@ -686,8 +865,98 @@ const CollectionTab: React.FC<CollectionTabProps> = ({ project, collectionPath, 
         }}
       >
         <CollectionIcon sx={{ fontSize: 16, color: 'text.secondary', ml: 1 }} />
-        <Typography sx={{ fontSize: '0.8rem', color: 'text.primary' }}>{collectionPath}</Typography>
-        <Box sx={{ flexGrow: 1 }} />
+        {pathEditing ? (
+          <TextField
+            size="small"
+            autoFocus
+            fullWidth
+            value={pathEditValue}
+            onChange={(e) => setPathEditValue(e.target.value)}
+            onFocus={(e) => e.target.select()}
+            onBlur={commitPathEdit}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                (e.target as HTMLInputElement).blur();
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                cancelPathEdit();
+              }
+            }}
+            placeholder="collection/doc/subcollection"
+            sx={{ flexGrow: 1, minWidth: 0 }}
+            InputProps={{
+              sx: {
+                fontSize: '0.8rem',
+                fontFamily: 'monospace',
+                height: 28,
+              },
+            }}
+          />
+        ) : (
+          <Box
+            onClick={startPathEdit}
+            title="Click to edit path"
+            sx={{
+              flexGrow: 1,
+              minWidth: 0,
+              display: 'flex',
+              alignItems: 'center',
+              cursor: 'text',
+              borderRadius: 0.5,
+              px: 0.5,
+              py: 0.25,
+              '&:hover': { bgcolor: 'action.hover' },
+            }}
+          >
+            <Breadcrumbs
+              separator={<NavigateNextIcon sx={{ fontSize: 14 }} />}
+              sx={{ minWidth: 0, '& .MuiBreadcrumbs-ol': { flexWrap: 'nowrap' } }}
+            >
+              {pathBreadcrumbs.map((crumb, index) => {
+                const isLast = index === pathBreadcrumbs.length - 1;
+                const canNavigate = crumb.isCollection && !isLast;
+                if (canNavigate) {
+                  return (
+                    <Link
+                      key={crumb.path}
+                      component="button"
+                      type="button"
+                      underline="hover"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        navigateToCollection(crumb.path);
+                      }}
+                      sx={{
+                        fontSize: '0.8rem',
+                        color: 'primary.main',
+                        cursor: 'pointer',
+                        border: 'none',
+                        background: 'none',
+                        p: 0,
+                        fontFamily: 'inherit',
+                      }}
+                    >
+                      {crumb.label}
+                    </Link>
+                  );
+                }
+                return (
+                  <Typography
+                    key={crumb.path}
+                    sx={{
+                      fontSize: '0.8rem',
+                      color: crumb.isCollection ? 'text.primary' : 'text.secondary',
+                      fontWeight: isLast && crumb.isCollection ? 600 : 400,
+                    }}
+                  >
+                    {crumb.label}
+                  </Typography>
+                );
+              })}
+            </Breadcrumbs>
+          </Box>
+        )}
         <TextField
           size="small"
           placeholder="Search"
@@ -737,6 +1006,7 @@ const CollectionTab: React.FC<CollectionTabProps> = ({ project, collectionPath, 
           <>
             {viewMode === 'table' && (
               <TableView
+                collectionPath={collectionPath}
                 documents={filteredDocs}
                 visibleFields={visibleFields}
                 editingCell={editingCell}
@@ -752,6 +1022,14 @@ const CollectionTab: React.FC<CollectionTabProps> = ({ project, collectionPath, 
                 formatValue={formatValue}
                 selectedRows={selectedRows}
                 setSelectedRows={setSelectedRows}
+                onLoadSubcollections={loadDocumentSubcollections}
+                onNavigateToCollection={navigateToCollection}
+                sortConfig={sortConfig}
+                onSortColumn={handleSortColumn}
+                onDeleteField={handleDeleteField}
+                hasMore={hasMore && queryMode === 'simple'}
+                loadingMore={loadingMore}
+                onLoadMore={loadMoreDocuments}
               />
             )}
 
@@ -767,11 +1045,17 @@ const CollectionTab: React.FC<CollectionTabProps> = ({ project, collectionPath, 
                 onCellEdit={handleCellEdit}
                 onCellSave={() => {
                   handleCellSave();
-                }} // Explicitly call handleCellSave
+                }}
                 onCellKeyDown={handleCellKeyDown}
                 getType={getType}
                 getTypeColor={getColor}
                 formatValue={formatValue}
+                onLoadSubcollections={loadDocumentSubcollections}
+                onNavigateToCollection={navigateToCollection}
+                onDeleteField={handleDeleteField}
+                hasMore={hasMore && queryMode === 'simple'}
+                loadingMore={loadingMore}
+                onLoadMore={loadMoreDocuments}
               />
             )}
 

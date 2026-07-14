@@ -3,18 +3,19 @@
  * Handles document filtering, sorting, and field extraction
  */
 
+import { isFirestoreTimestamp } from './dateUtils';
 import { FirestoreValue } from './firestoreUtils';
 
 /**
  * Filter operators and their comparison functions
  */
 const FILTER_COMPARATORS: Record<string, (a: FirestoreValue, b: FirestoreValue) => boolean> = {
-  '==': (a, b) => String(a) === String(b),
-  '!=': (a, b) => String(a) !== String(b),
-  '<': (a, b) => (a as number) < (b as number),
-  '>': (a, b) => (a as number) > (b as number),
-  '<=': (a, b) => (a as number) <= (b as number),
-  '>=': (a, b) => (a as number) >= (b as number),
+  '==': (a, b) => compareSortableValues(a, b) === 0,
+  '!=': (a, b) => compareSortableValues(a, b) !== 0,
+  '<': (a, b) => compareSortableValues(a, b) < 0,
+  '>': (a, b) => compareSortableValues(a, b) > 0,
+  '<=': (a, b) => compareSortableValues(a, b) <= 0,
+  '>=': (a, b) => compareSortableValues(a, b) >= 0,
 };
 
 export interface Document {
@@ -36,8 +37,42 @@ export interface SortConfig {
 export interface ProcessOptions {
   filters?: Filter[];
   searchText?: string;
-  sortConfig?: SortConfig | null;
+  sortConfig?: SortConfig | SortConfig[] | null;
 }
+
+/** Convert Firestore-ish values into a comparable primitive for client-side sort/filter. */
+export const toComparable = (value: FirestoreValue): number | string | boolean | null => {
+  if (value == null) return null;
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (typeof value === 'string') {
+    if (/^\d{4}-\d{2}-\d{2}/.test(value)) {
+      const t = Date.parse(value);
+      if (!isNaN(t)) return t;
+    }
+    return value;
+  }
+  if (value instanceof Date) return value.getTime();
+  if (isFirestoreTimestamp(value)) {
+    const seconds = value._seconds ?? value.seconds ?? 0;
+    const nanos = (value as { _nanoseconds?: number; nanoseconds?: number })._nanoseconds ?? value.nanoseconds ?? 0;
+    return seconds * 1000 + nanos / 1e6;
+  }
+  if (typeof value === 'object') {
+    return JSON.stringify(value);
+  }
+  return String(value);
+};
+
+export const compareSortableValues = (a: FirestoreValue, b: FirestoreValue): number => {
+  const aVal = toComparable(a);
+  const bVal = toComparable(b);
+  if (aVal == null && bVal == null) return 0;
+  if (aVal == null) return 1;
+  if (bVal == null) return -1;
+  if (typeof aVal === 'number' && typeof bVal === 'number') return aVal - bVal;
+  if (typeof aVal === 'boolean' && typeof bVal === 'boolean') return Number(aVal) - Number(bVal);
+  return String(aVal).localeCompare(String(bVal));
+};
 
 /**
  * Extracts all unique field names from a list of documents
@@ -113,33 +148,20 @@ export const filterDocumentsByText = (documents: Document[], searchText: string)
 };
 
 /**
- * Sorts documents by a specified field
+ * Sorts documents by one or more fields (stable multi-sort).
  */
-export const sortDocuments = (documents: Document[], sortConfig: SortConfig | null): Document[] => {
-  if (!sortConfig?.field) return documents;
-
-  const { field, direction } = sortConfig;
-  const isDescending = direction === 'desc';
+export const sortDocuments = (documents: Document[], sortConfig: SortConfig | SortConfig[] | null): Document[] => {
+  const levels = Array.isArray(sortConfig) ? sortConfig.filter((s) => s?.field) : sortConfig?.field ? [sortConfig] : [];
+  if (levels.length === 0) return documents;
 
   return [...documents].sort((a, b) => {
-    const aVal = a.data?.[field];
-    const bVal = b.data?.[field];
-
-    // Handle null/undefined values (push to end)
-    if (aVal == null && bVal == null) return 0;
-    if (aVal == null) return 1;
-    if (bVal == null) return -1;
-
-    // Compare values
-    let comparison = 0;
-
-    if (typeof aVal === 'number' && typeof bVal === 'number') {
-      comparison = aVal - bVal;
-    } else {
-      comparison = String(aVal).localeCompare(String(bVal));
+    for (const level of levels) {
+      const comparison = compareSortableValues(a.data?.[level.field], b.data?.[level.field]);
+      if (comparison !== 0) {
+        return level.direction === 'desc' ? -comparison : comparison;
+      }
     }
-
-    return isDescending ? -comparison : comparison;
+    return 0;
   });
 };
 
@@ -191,9 +213,6 @@ export const createEmptyFilter = (): Filter => ({
 });
 
 /**
- * Creates default sort configuration
+ * Creates default sort configuration (no sort)
  */
-export const createDefaultSortConfig = (): SortConfig => ({
-  field: '',
-  direction: 'asc',
-});
+export const createDefaultSortConfig = (): SortConfig[] => [];

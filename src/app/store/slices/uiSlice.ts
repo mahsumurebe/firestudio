@@ -143,6 +143,21 @@ const uiSlice = createSlice({
       const { id, expanded } = action.payload;
       state.expandedSidebarItems[id] = expanded;
     },
+    updateTabCollectionPath: (
+      state,
+      action: PayloadAction<{ tabId: string; collectionPath: string; label?: string }>,
+    ) => {
+      const tab = state.openTabs.find((t) => t.id === action.payload.tabId);
+      if (!tab) return;
+      tab.collectionPath = action.payload.collectionPath;
+      if (action.payload.label) {
+        tab.label = action.payload.label;
+      } else if (tab.databaseLabel) {
+        tab.label = `${tab.databaseLabel} · ${action.payload.collectionPath}`;
+      } else {
+        tab.label = action.payload.collectionPath;
+      }
+    },
   },
 });
 
@@ -160,6 +175,7 @@ export const {
   setSidebarOpen,
   toggleSidebarItem,
   setSidebarItemExpanded,
+  updateTabCollectionPath,
 } = uiSlice.actions;
 
 // Selectors

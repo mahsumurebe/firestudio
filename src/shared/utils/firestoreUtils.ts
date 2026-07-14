@@ -147,9 +147,26 @@ export const convertToFirestoreValue = (value: FirestoreValue): FirestoreRestVal
   if (typeof value === 'number') {
     return Number.isInteger(value) ? { integerValue: value.toString() } : { doubleValue: value };
   }
-  if (typeof value === 'string') return { stringValue: value };
+  if (typeof value === 'string') {
+    // Filter helper: ISO dates as timestamps when parsing JS where values that look like dates
+    if (/^\d{4}-\d{2}-\d{2}T/.test(value) || /^\d{4}-\d{2}-\d{2}$/.test(value)) {
+      const date = new Date(value);
+      if (!isNaN(date.getTime())) return { timestampValue: date.toISOString() };
+    }
+    return { stringValue: value };
+  }
   if (Array.isArray(value)) {
     return { arrayValue: { values: value.map(convertToFirestoreValue) } };
+  }
+  if (value instanceof Date) {
+    return { timestampValue: value.toISOString() };
+  }
+  if (typeof value === 'object' && value !== null) {
+    if ('_seconds' in value || 'seconds' in value) {
+      const seconds =
+        (value as { _seconds?: number; seconds?: number })._seconds ?? (value as { seconds?: number }).seconds ?? 0;
+      return { timestampValue: new Date(seconds * 1000).toISOString() };
+    }
   }
   return { stringValue: String(value) };
 };

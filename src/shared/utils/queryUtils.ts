@@ -18,7 +18,7 @@ const QUERY_PATTERNS = {
   limit: /\.limit\s*\(\s*(\d+)\s*\)/,
   select: /\.select\s*\(\s*([^)]+)\s*\)/,
   where: /\.where\s*\(\s*["'`]([^"'`]+)["'`]\s*,\s*["'`]([^"'`]+)["'`]\s*,\s*([^)]+)\s*\)/g,
-  orderBy: /\.orderBy\s*\(\s*["'`]([^"'`]+)["'`](?:\s*,\s*["'`]?(asc|desc)["'`]?)?\s*\)/i,
+  orderBy: /\.orderBy\s*\(\s*["'`]([^"'`]+)["'`](?:\s*,\s*["'`]?(asc|desc)["'`]?)?\s*\)/gi,
 };
 
 /**
@@ -58,7 +58,7 @@ export interface QueryParams {
   limit: number;
   select: string[];
   where: WhereCondition[];
-  orderBy: OrderByConfig | null;
+  orderBy: OrderByConfig[];
 }
 
 export interface FieldFilter {
@@ -111,7 +111,7 @@ export const parseJsQueryString = (
     limit: defaultLimit,
     select: [],
     where: [],
-    orderBy: null,
+    orderBy: [],
   };
 
   // Extract collection
@@ -146,13 +146,13 @@ export const parseJsQueryString = (
     });
   }
 
-  // Extract orderBy
-  const orderByMatch = queryString.match(QUERY_PATTERNS.orderBy);
-  if (orderByMatch) {
-    params.orderBy = {
+  // Extract all orderBy clauses (multi-sort)
+  let orderByMatch;
+  while ((orderByMatch = QUERY_PATTERNS.orderBy.exec(queryString)) !== null) {
+    params.orderBy.push({
       field: orderByMatch[1],
       direction: orderByMatch[2] || 'asc',
-    };
+    });
   }
 
   return params;
@@ -184,14 +184,12 @@ export const buildStructuredQuery = (queryParams: QueryParams): StructuredQuery 
     structuredQuery.where = buildWhereClause(where);
   }
 
-  // Add ordering
-  if (orderBy) {
-    structuredQuery.orderBy = [
-      {
-        field: { fieldPath: orderBy.field },
-        direction: orderBy.direction.toUpperCase() === 'DESC' ? 'DESCENDING' : 'ASCENDING',
-      },
-    ];
+  // Add ordering (supports multi orderBy)
+  if (orderBy.length > 0) {
+    structuredQuery.orderBy = orderBy.map((o) => ({
+      field: { fieldPath: o.field },
+      direction: o.direction.toUpperCase() === 'DESC' ? 'DESCENDING' : 'ASCENDING',
+    }));
   }
 
   return structuredQuery;
@@ -263,7 +261,7 @@ interface SimpleFilter {
 }
 
 interface SimpleSortConfig {
-  field: string | null;
+  field: string;
   direction: 'asc' | 'desc';
 }
 
@@ -280,7 +278,7 @@ const formatFilterValue = (value: FirestoreValue): string => {
 export const generateJsQueryFromSimpleParams = (
   collectionPath: string,
   filters: SimpleFilter[],
-  sortConfig: SimpleSortConfig,
+  sortConfig: SimpleSortConfig | SimpleSortConfig[] | null,
   limit: number = 50,
 ): string => {
   const lines: string[] = [];
@@ -293,8 +291,13 @@ export const generateJsQueryFromSimpleParams = (
     lines.push(`        .where('${f.field}', '${f.operator}', ${formatFilterValue(f.value)})`);
   }
 
-  if (sortConfig.field) {
-    lines.push(`        .orderBy('${sortConfig.field}', '${sortConfig.direction}')`);
+  const sortLevels = Array.isArray(sortConfig)
+    ? sortConfig.filter((s) => s?.field)
+    : sortConfig?.field
+      ? [sortConfig]
+      : [];
+  for (const s of sortLevels) {
+    lines.push(`        .orderBy('${s.field}', '${s.direction}')`);
   }
 
   lines.push(`        .limit(${limit})`);

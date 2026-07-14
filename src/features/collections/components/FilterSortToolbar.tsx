@@ -1,13 +1,13 @@
 import React, { useRef, useEffect } from 'react';
 import { Box, Button, IconButton, Typography } from '@mui/material';
 import { FilterList as FilterIcon, Sort as SortIcon } from '@mui/icons-material';
-import { Filter, SortConfig } from '../store/collectionSlice';
+import { Filter, SortConfig, normalizeSortConfig } from '../store/collectionSlice';
 
 interface FilterSortToolbarProps {
   filters: Filter[];
   setFilters: (filters: Filter[]) => void;
-  sortConfig: SortConfig;
-  setSortConfig: (config: SortConfig) => void;
+  sortConfig: SortConfig[];
+  setSortConfig: (config: SortConfig[]) => void;
   allFields: string[];
   onApply?: () => void;
 }
@@ -25,6 +25,7 @@ const FilterSortToolbar: React.FC<FilterSortToolbarProps> = ({
 
   const filterMenuRef = useRef<HTMLDivElement>(null);
   const sortMenuRef = useRef<HTMLDivElement>(null);
+  const sortLevels = normalizeSortConfig(sortConfig);
 
   // Close popups when clicking outside
   useEffect(() => {
@@ -45,6 +46,13 @@ const FilterSortToolbar: React.FC<FilterSortToolbarProps> = ({
       document.removeEventListener('mousedown', handleClickOutside);
     };
   }, [filterMenuOpen, sortMenuOpen]);
+
+  const sortSummary =
+    sortLevels.length === 0
+      ? ''
+      : sortLevels.length === 1
+        ? `(${sortLevels[0].field} ${sortLevels[0].direction === 'asc' ? '↑' : '↓'})`
+        : `(${sortLevels.length})`;
 
   return (
     <Box sx={{ display: 'flex', alignItems: 'center', p: 0.5, borderBottom: 1, borderColor: 'divider', gap: 1 }}>
@@ -118,7 +126,7 @@ const FilterSortToolbar: React.FC<FilterSortToolbarProps> = ({
                   onChange={(e) => {
                     setFilters(filters.map((f, i) => (i === idx ? { ...f, value: e.target.value } : f)));
                   }}
-                  placeholder="Value"
+                  placeholder="Value (ISO date for timestamps)"
                   style={{ flex: 1, padding: '4px 8px', fontSize: '0.8rem', borderRadius: 4 }}
                 />
                 <IconButton size="small" onClick={() => setFilters(filters.filter((_, i) => i !== idx))}>
@@ -159,10 +167,10 @@ const FilterSortToolbar: React.FC<FilterSortToolbarProps> = ({
           sx={{
             textTransform: 'none',
             fontSize: '0.75rem',
-            bgcolor: sortConfig.field ? 'action.selected' : 'transparent',
+            bgcolor: sortLevels.length > 0 ? 'action.selected' : 'transparent',
           }}
         >
-          Sort {sortConfig.field && `(${sortConfig.field} ${sortConfig.direction === 'asc' ? '↑' : '↓'})`}
+          Sort {sortSummary}
         </Button>
         {sortMenuOpen && (
           <Box
@@ -177,23 +185,28 @@ const FilterSortToolbar: React.FC<FilterSortToolbarProps> = ({
               borderRadius: 1,
               boxShadow: 3,
               zIndex: 1000,
-              minWidth: 200,
+              minWidth: 240,
               p: 1,
             }}
           >
-            <Typography sx={{ fontSize: '0.8rem', fontWeight: 600, mb: 1, color: 'text.primary' }}>Sort By</Typography>
+            <Typography sx={{ fontSize: '0.8rem', fontWeight: 600, mb: 0.5, color: 'text.primary' }}>
+              Sort By
+            </Typography>
+            <Typography sx={{ fontSize: '0.7rem', color: 'text.secondary', mb: 1 }}>
+              Click replaces · Shift+click adds multi-sort
+            </Typography>
             <Box
               sx={{
                 display: 'flex',
                 flexDirection: 'column',
                 gap: 0.5,
-                maxHeight: 200,
+                maxHeight: 220,
                 overflow: 'auto',
               }}
             >
               <Box
                 onClick={() => {
-                  setSortConfig({ field: null, direction: 'asc' });
+                  setSortConfig([]);
                   setSortMenuOpen(false);
                   setTimeout(() => onApply?.(), 50);
                 }}
@@ -203,42 +216,61 @@ const FilterSortToolbar: React.FC<FilterSortToolbarProps> = ({
                   cursor: 'pointer',
                   borderRadius: 0.5,
                   '&:hover': { bgcolor: 'action.hover' },
-                  color: !sortConfig.field ? 'primary.main' : 'text.primary',
+                  color: sortLevels.length === 0 ? 'primary.main' : 'text.primary',
                 }}
               >
                 None
               </Box>
-              {allFields.map((f) => (
-                <Box
-                  key={f}
-                  onClick={() => {
-                    if (sortConfig.field === f) {
-                      setSortConfig({
-                        field: f,
-                        direction: sortConfig.direction === 'asc' ? 'desc' : 'asc',
-                      });
-                    } else {
-                      setSortConfig({ field: f, direction: 'asc' });
-                    }
-                    setSortMenuOpen(false);
-                    setTimeout(() => onApply?.(), 50);
-                  }}
-                  sx={{
-                    px: 1,
-                    py: 0.5,
-                    cursor: 'pointer',
-                    borderRadius: 0.5,
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    '&:hover': { bgcolor: 'action.hover' },
-                    color: sortConfig.field === f ? 'primary.main' : 'text.primary',
-                    fontWeight: sortConfig.field === f ? 600 : 400,
-                  }}
-                >
-                  <span style={{ fontSize: '0.8rem' }}>{f}</span>
-                  {sortConfig.field === f && <span>{sortConfig.direction === 'asc' ? '↑' : '↓'}</span>}
-                </Box>
-              ))}
+              {allFields.map((f) => {
+                const levelIdx = sortLevels.findIndex((s) => s.field === f);
+                const active = levelIdx !== -1;
+                const level = active ? sortLevels[levelIdx] : null;
+                return (
+                  <Box
+                    key={f}
+                    onClick={(e) => {
+                      if (e.shiftKey) {
+                        if (!active) {
+                          setSortConfig([...sortLevels, { field: f, direction: 'asc' }]);
+                        } else {
+                          setSortConfig(
+                            sortLevels.map((s, i) =>
+                              i === levelIdx ? { ...s, direction: s.direction === 'asc' ? 'desc' : 'asc' } : s,
+                            ),
+                          );
+                        }
+                      } else if (active && sortLevels.length === 1) {
+                        setSortConfig([{ field: f, direction: level!.direction === 'asc' ? 'desc' : 'asc' }]);
+                      } else {
+                        setSortConfig([{ field: f, direction: 'asc' }]);
+                      }
+                      setSortMenuOpen(false);
+                      setTimeout(() => onApply?.(), 50);
+                    }}
+                    sx={{
+                      px: 1,
+                      py: 0.5,
+                      cursor: 'pointer',
+                      borderRadius: 0.5,
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 1,
+                      '&:hover': { bgcolor: 'action.hover' },
+                      color: active ? 'primary.main' : 'text.primary',
+                      fontWeight: active ? 600 : 400,
+                    }}
+                  >
+                    <span style={{ fontSize: '0.8rem' }}>{f}</span>
+                    {active && (
+                      <span style={{ fontSize: '0.75rem', whiteSpace: 'nowrap' }}>
+                        {sortLevels.length > 1 ? `${levelIdx + 1}. ` : ''}
+                        {level!.direction === 'asc' ? '↑' : '↓'}
+                      </span>
+                    )}
+                  </Box>
+                );
+              })}
             </Box>
           </Box>
         )}

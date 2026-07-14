@@ -20,6 +20,7 @@ export {
   updateDocument,
   addDocument,
   deleteDocument,
+  deleteDocumentFields,
   createCollection,
   renameCollection,
   deleteCollection,
