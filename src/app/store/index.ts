@@ -28,6 +28,10 @@ import projectsReducer, {
   connectServiceAccount,
   connectEmulatorProject,
   refreshCollections,
+  addFirestoreDatabase,
+  addGoogleFirestoreDatabase,
+  setActiveFirestoreDatabase,
+  refreshGoogleAccountProjects,
   Project,
   GoogleAccount,
 } from '../../features/projects/store/projectsSlice';
@@ -54,9 +58,13 @@ projectsPersistenceListener.startListening({
     removeProject,
     updateProject,
     addGoogleAccount,
+    setActiveFirestoreDatabase,
     connectServiceAccount.fulfilled,
     connectEmulatorProject.fulfilled,
     refreshCollections.fulfilled,
+    addFirestoreDatabase.fulfilled,
+    addGoogleFirestoreDatabase.fulfilled,
+    refreshGoogleAccountProjects.fulfilled,
   ),
   effect: (_, api) => {
     const state = api.getState() as { projects: { items: (Project | GoogleAccount)[] } };

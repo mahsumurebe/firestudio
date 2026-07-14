@@ -48,6 +48,8 @@ export const saveProjectsToStorage = (projects: (Project | GoogleAccount)[]) => 
               authMethod: 'google',
               refreshToken: proj.refreshToken || p.refreshToken || null,
               collections: proj.collections || [],
+              firestoreDatabases: proj.firestoreDatabases || [],
+              activeFirestoreDatabaseId: proj.activeFirestoreDatabaseId,
             })),
           };
         } else if (isProject(p) && p.authMethod === 'emulator') {
@@ -69,6 +71,8 @@ export const saveProjectsToStorage = (projects: (Project | GoogleAccount)[]) => 
             authMethod: p.authMethod,
             refreshToken: p.refreshToken || null,
             collections: p.collections || [],
+            firestoreDatabases: p.firestoreDatabases || [],
+            activeFirestoreDatabaseId: p.activeFirestoreDatabaseId,
           };
         }
         return null;

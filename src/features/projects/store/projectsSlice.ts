@@ -487,7 +487,9 @@ function mapGoogleProjectFromApi(
       : [{ databaseId: '(default)', collections: proj.collections || [] }];
 
   const existingByDbId = new Map((existing?.firestoreDatabases || []).map((fd) => [fd.databaseId, fd]));
+  const apiDbIds = new Set(fromApi.map((fd) => fd.databaseId));
 
+  // Prefer API databases, but keep locally added custom DBs that the API list missed
   const firestoreDatabases: FirestoreDatabase[] = fromApi.map((fd, idx) => {
     const prev = existingByDbId.get(fd.databaseId);
     const safe = fd.databaseId.replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -498,6 +500,26 @@ function mapGoogleProjectFromApi(
       collections: normalizeCollections(fd.collections || []),
     };
   });
+
+  for (const prev of existing?.firestoreDatabases || []) {
+    if (!apiDbIds.has(prev.databaseId)) {
+      firestoreDatabases.push({
+        ...prev,
+        collections: prev.collections || [],
+      });
+    }
+  }
+
+  // If API fell back to only (default) but we already know custom DBs, keep customs too
+  // (handled above). Ensure we never wipe to empty.
+  if (firestoreDatabases.length === 0) {
+    firestoreDatabases.push({
+      id: `g-${proj.projectId}-default-0`,
+      databaseId: '(default)',
+      label: 'Default',
+      collections: normalizeCollections(proj.collections || []),
+    });
+  }
 
   const prevActive = existing?.activeFirestoreDatabaseId;
   const activeFirestoreDatabaseId =

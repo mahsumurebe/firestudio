@@ -73,6 +73,16 @@ describe('saveProjectsToStorage', () => {
           authMethod: 'google',
           refreshToken: 'rt_proj',
           collections: [],
+          firestoreDatabases: [
+            { id: 'fd-default', databaseId: '(default)', label: 'Default', collections: [] },
+            {
+              id: 'fd-custom',
+              databaseId: 'analytics',
+              label: 'Analytics',
+              collections: [{ id: 'events', path: 'events' }],
+            },
+          ],
+          activeFirestoreDatabaseId: 'fd-custom',
         },
       ],
     };
@@ -86,8 +96,42 @@ describe('saveProjectsToStorage', () => {
     expect(saved[0].refreshToken).toBe('rt_123');
     expect(saved[0].projects).toHaveLength(1);
     expect(saved[0].projects[0].refreshToken).toBe('rt_proj');
+    expect(saved[0].projects[0].firestoreDatabases).toEqual([
+      { id: 'fd-default', databaseId: '(default)', label: 'Default', collections: [] },
+      { id: 'fd-custom', databaseId: 'analytics', label: 'Analytics', collections: [{ id: 'events', path: 'events' }] },
+    ]);
+    expect(saved[0].projects[0].activeFirestoreDatabaseId).toBe('fd-custom');
     // accessToken should NOT be persisted (runtime only)
     expect(saved[0].accessToken).toBeUndefined();
+  });
+
+  it('round-trips custom firestoreDatabases for Google nested projects', () => {
+    const account: GoogleAccount = {
+      id: 'g1',
+      type: 'googleAccount',
+      email: 'test@gmail.com',
+      name: 'Test User',
+      refreshToken: 'rt_123',
+      projects: [
+        {
+          id: 'g1-proj1',
+          projectId: 'proj1',
+          parentAccountId: 'g1',
+          authMethod: 'google',
+          firestoreDatabases: [
+            { id: 'fd1', databaseId: '(default)', collections: [] },
+            { id: 'fd2', databaseId: 'staging', label: 'Staging', collections: [] },
+          ],
+          activeFirestoreDatabaseId: 'fd2',
+        },
+      ],
+    };
+
+    saveProjectsToStorage([account]);
+    const loaded = loadProjectsFromStorage() as GoogleAccount[];
+    expect(loaded[0].projects?.[0].firestoreDatabases).toHaveLength(2);
+    expect(loaded[0].projects?.[0].firestoreDatabases?.[1].databaseId).toBe('staging');
+    expect(loaded[0].projects?.[0].activeFirestoreDatabaseId).toBe('fd2');
   });
 
   it('filters out null entries from unknown item types', () => {
